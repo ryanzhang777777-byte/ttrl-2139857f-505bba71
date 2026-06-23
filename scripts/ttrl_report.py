@@ -12,7 +12,7 @@ base = load("eval_base.json")
 ttrl = load("eval_ttrl.json")
 tlog = load("train_log.json")
 
-lines = ["# TTRL reproduction — Qwen/Qwen3.5-0.8B-Base on AIME\n"]
+lines = ["# TTRL reproduction — Qwen/Qwen3.5-0.8B-Base on MATH-L1\n"]
 lines.append("Test-Time RL (arXiv:2504.16084): majority-vote pseudo-labels -> GRPO, "
              "**no ground-truth labels** used in training. Fresh base (non-instruct) model.\n")
 
@@ -20,7 +20,7 @@ if base is None:
     lines.append("\n**Status:** no baseline eval produced yet — see status.txt / smoke.txt.\n")
 else:
     nkey = [k for k in base if k.startswith("maj@")][0]
-    lines.append("\n## Results (AIME-TTT, pass@1 = avg@n)\n")
+    lines.append("\n## Results (MATH-L1-TTT, pass@1 = avg@n)\n")
     lines.append("| Method | pass@1 | " + nkey + " |")
     lines.append("|---|---|---|")
     lines.append(f"| Base (no TTRL) | {base['pass@1']} | {base[nkey]} |")
