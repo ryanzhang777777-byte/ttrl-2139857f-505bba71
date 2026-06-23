@@ -106,8 +106,12 @@ fi
 TEST_JSON="verl/data/${TASK}/test.json"
 log "TASK=${TASK}  test set: ${TEST_JSON}"
 run_eval () {  # $1 = model path/id, $2 = label, $3 = out json
-  $PY scripts/ttrl_eval.py --model "$1" --label "$2" --out "$3" \
-      --data "$TEST_JSON" --n 16 --max-tokens 1024 2>&1 | tail -20
+  # HF-based eval (NOT vLLM): the trained ckpt is saved with Qwen3_5TextConfig,
+  # which vLLM's qwen3_5 loader rejects. AutoModelForCausalLM loads BOTH the base
+  # and the trained ckpt, so base & ttrl are scored by the identical engine ->
+  # strictly comparable. n=8 / 768 tok keeps two HF evals within the time budget.
+  $PY -u scripts/ttrl_eval_hf.py --model "$1" --label "$2" --out "$3" \
+      --data "$TEST_JSON" --n 8 --max-tokens 768 --temperature 0.6 2>&1 | tail -8
 }
 
 if [ "$FAST_TRAIN" = "1" ]; then
@@ -132,8 +136,8 @@ log "STAGE train: standalone TTRL GRPO (no verl) — test-time RL on ${TASK} tes
 $PY -u scripts/ttrl_grpo.py --model "$MODEL_ID" \
     --data "$TEST_JSON" \
     --out "$HFDIR" --artifacts "$ART" \
-    --steps "${TTRL_STEPS:-30}" --group-size 8 --prompts-per-step 8 \
-    --max-new-tokens 1024 --lr 1e-6 --kl-coef 0.0 2>&1 | tee "$ART/train.log" | tail -80
+    --steps "${TTRL_STEPS:-24}" --group-size 8 --prompts-per-step 8 \
+    --max-new-tokens 1024 --lr 4e-6 --kl-coef 0.0 2>&1 | tee "$ART/train.log" | tail -80
 TRAIN_RC=${PIPESTATUS[0]}
 [ "$TRAIN_RC" -ne 0 ] && log "training returned non-zero ($TRAIN_RC); see train.log"
 
