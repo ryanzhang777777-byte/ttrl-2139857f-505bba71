@@ -120,102 +120,146 @@ def main():
     def fmt(d):
         return d["prompt"] + "\nPlease reason step by step, and put your final answer within \\boxed{}."
 
+    import time as _t
+
+    def save_ckpt(tag):
+        model.config.use_cache = True
+        model.save_pretrained(args.out)
+        tok.save_pretrained(args.out)
+        model.config.use_cache = False
+        print(f"[ckpt] saved ({tag}) -> {args.out}", flush=True)
+
     log = []
     G = args.group_size
+    saved_any = False
     for step in range(args.steps):
-        batch = random.sample(data, min(args.prompts_per_step, len(data)))
-        prompts = [fmt(d) for d in batch]
-        gts = [str(d["answer"]) for d in batch]
+        # Whole step is guarded: a transient CUDA OOM / bad generation on one step
+        # must NOT kill the whole run (this is what crashed earlier ~step 3-4).
+        try:
+            batch = random.sample(data, min(args.prompts_per_step, len(data)))
+            prompts = [fmt(d) for d in batch]
+            gts = [str(d["answer"]) for d in batch]
 
-        # ---- 1. sample G rollouts per prompt ----
-        import time as _t
-        _g0 = _t.time()
-        model.eval()
-        all_seq, all_promptlen, group_rewards, group_meta = [], [], [], []
-        with torch.no_grad():
-            for pi, ptext in enumerate(prompts):
-                enc = tok(ptext, return_tensors="pt").to(dev)
-                plen = enc.input_ids.shape[1]
-                gen = model.generate(
-                    **enc, do_sample=True, temperature=args.temperature, top_p=0.95,
-                    max_new_tokens=args.max_new_tokens, num_return_sequences=G,
-                    pad_token_id=tok.pad_token_id)
-                texts = tok.batch_decode(gen[:, plen:], skip_special_tokens=True)
-                answers = [extract_answer(t) for t in texts]
-                # ---- 2. majority-vote pseudo-label (NO ground truth) ----
-                pseudo, ratio = majority_vote(answers)
-                # ---- 3. binary reward vs pseudo-label ----
-                rewards = [1.0 if (a is not None and equal(a, pseudo)) else 0.0 for a in answers]
-                # reporting only (uses GT, not for training):
-                gt_acc = sum(1.0 for a in answers if equal(a, gts[pi])) / G
-                label_ok = 1.0 if equal(pseudo, gts[pi]) else 0.0
-                for gi in range(G):
-                    all_seq.append(gen[gi])
-                    all_promptlen.append(plen)
-                group_rewards.append(rewards)
-                group_meta.append({"pseudo": pseudo, "ratio": ratio,
-                                    "gt_acc": gt_acc, "label_ok": label_ok,
-                                    "mean_r": sum(rewards) / G})
-                print(f"[step {step}] rollout prompt {pi+1}/{len(prompts)} "
-                      f"({_t.time()-_g0:.1f}s elapsed)", flush=True)
+            # ---- 1. sample G rollouts per prompt ----
+            _g0 = _t.time()
+            model.eval()
+            # Keep rollout sequences on CPU during the update phase so the GPU
+            # isn't holding 64 long sequences alongside the training graph.
+            all_seq_cpu, all_promptlen, group_rewards, group_meta = [], [], [], []
+            with torch.no_grad():
+                for pi, ptext in enumerate(prompts):
+                    enc = tok(ptext, return_tensors="pt").to(dev)
+                    plen = enc.input_ids.shape[1]
+                    gen = model.generate(
+                        **enc, do_sample=True, temperature=args.temperature, top_p=0.95,
+                        max_new_tokens=args.max_new_tokens, num_return_sequences=G,
+                        pad_token_id=tok.pad_token_id)
+                    texts = tok.batch_decode(gen[:, plen:], skip_special_tokens=True)
+                    answers = [extract_answer(t) for t in texts]
+                    # ---- 2. majority-vote pseudo-label (NO ground truth) ----
+                    pseudo, ratio = majority_vote(answers)
+                    # ---- 3. binary reward vs pseudo-label ----
+                    rewards = [1.0 if (a is not None and equal(a, pseudo)) else 0.0 for a in answers]
+                    # reporting only (uses GT, not for training):
+                    gt_acc = sum(1.0 for a in answers if equal(a, gts[pi])) / G
+                    label_ok = 1.0 if equal(pseudo, gts[pi]) else 0.0
+                    for gi in range(G):
+                        all_seq_cpu.append(gen[gi].detach().to("cpu"))
+                        all_promptlen.append(plen)
+                    group_rewards.append(rewards)
+                    group_meta.append({"pseudo": pseudo, "ratio": ratio,
+                                        "gt_acc": gt_acc, "label_ok": label_ok,
+                                        "mean_r": sum(rewards) / G})
+                    del gen, enc
+                    print(f"[step {step}] rollout prompt {pi+1}/{len(prompts)} "
+                          f"({_t.time()-_g0:.1f}s elapsed)", flush=True)
+            torch.cuda.empty_cache()
 
-        # ---- 4. GRPO advantages (group-normalized) ----
-        advs = []
-        for rewards in group_rewards:
-            r = torch.tensor(rewards)
-            a = (r - r.mean()) / (r.std() + 1e-6)
-            advs.extend(a.tolist())
+            # ---- 4. GRPO advantages (group-normalized) ----
+            advs = []
+            for rewards in group_rewards:
+                r = torch.tensor(rewards)
+                a = (r - r.mean()) / (r.std() + 1e-6)
+                advs.extend(a.tolist())
 
-        # ---- policy gradient update (token-mean logp * adv + KL penalty) ----
-        model.train()
-        opt.zero_grad()
-        total_loss, total_kl, ntok = 0.0, 0.0, 0
-        for idx in range(len(all_seq)):
-            seq = all_seq[idx].unsqueeze(0).to(dev)
-            plen = all_promptlen[idx]
-            adv = advs[idx]
-            if abs(adv) < 1e-8:
-                continue
-            attn = (seq != tok.pad_token_id).long()
-            out = model(seq, attention_mask=attn)
-            logits = out.logits[:, :-1, :]
-            tgt = seq[:, 1:]
-            logp = torch.log_softmax(logits.float(), dim=-1).gather(
-                -1, tgt.unsqueeze(-1)).squeeze(-1)
-            resp_mask = torch.zeros_like(tgt, dtype=torch.float)
-            resp_mask[:, plen - 1:] = 1.0
-            resp_mask = resp_mask * attn[:, 1:].float()
-            denom = resp_mask.sum().clamp(min=1.0)
-            pg = -(adv * (logp * resp_mask).sum() / denom)
-            kl = torch.tensor(0.0, device=dev)
-            if args.kl_coef > 0:
-                with torch.no_grad():
-                    rlogits = ref(seq, attention_mask=attn).logits[:, :-1, :]
-                    rlogp = torch.log_softmax(rlogits.float(), dim=-1).gather(
+            # ---- policy gradient update (token-mean logp * adv + KL penalty) ----
+            model.train()
+            opt.zero_grad()
+            total_loss, total_kl, ntok = 0.0, 0.0, 0
+            n_active = sum(1 for a in advs if abs(a) >= 1e-8)
+            denom_n = max(1, n_active)
+            for idx in range(len(all_seq_cpu)):
+                adv = advs[idx]
+                if abs(adv) < 1e-8:
+                    continue
+                try:
+                    seq = all_seq_cpu[idx].unsqueeze(0).to(dev)
+                    plen = all_promptlen[idx]
+                    attn = (seq != tok.pad_token_id).long()
+                    out = model(seq, attention_mask=attn)
+                    logits = out.logits[:, :-1, :]
+                    tgt = seq[:, 1:]
+                    logp = torch.log_softmax(logits.float(), dim=-1).gather(
                         -1, tgt.unsqueeze(-1)).squeeze(-1)
-                kl = ((logp - rlogp) * resp_mask).sum() / denom
-            loss = (pg + args.kl_coef * kl) / len(all_seq)
-            loss.backward()
-            total_loss += pg.item(); total_kl += kl.item(); ntok += 1
-        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-        opt.step()
+                    resp_mask = torch.zeros_like(tgt, dtype=torch.float)
+                    resp_mask[:, plen - 1:] = 1.0
+                    resp_mask = resp_mask * attn[:, 1:].float()
+                    denom = resp_mask.sum().clamp(min=1.0)
+                    pg = -(adv * (logp * resp_mask).sum() / denom)
+                    kl = torch.tensor(0.0, device=dev)
+                    if args.kl_coef > 0:
+                        with torch.no_grad():
+                            rlogits = ref(seq, attention_mask=attn).logits[:, :-1, :]
+                            rlogp = torch.log_softmax(rlogits.float(), dim=-1).gather(
+                                -1, tgt.unsqueeze(-1)).squeeze(-1)
+                        kl = ((logp - rlogp) * resp_mask).sum() / denom
+                    loss = (pg + args.kl_coef * kl) / denom_n
+                    loss.backward()
+                    total_loss += pg.item(); total_kl += kl.item(); ntok += 1
+                    del out, logits, logp, seq, attn
+                except torch.cuda.OutOfMemoryError:
+                    print(f"[step {step}] OOM on seq {idx}; skipping it", flush=True)
+                    opt.zero_grad(set_to_none=True)
+                    torch.cuda.empty_cache()
+                    continue
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            opt.step()
+            opt.zero_grad(set_to_none=True)
+            torch.cuda.empty_cache()
 
-        mr = sum(m["mean_r"] for m in group_meta) / len(group_meta)
-        lacc = sum(m["label_ok"] for m in group_meta) / len(group_meta)
-        gacc = sum(m["gt_acc"] for m in group_meta) / len(group_meta)
-        rat = sum(m["ratio"] for m in group_meta) / len(group_meta)
-        rec = {"step": step, "mean_reward": round(mr, 3),
-               "label_accuracy": round(lacc, 3), "gt_pass@1": round(gacc, 3),
-               "majority_ratio": round(rat, 3), "pg_loss": round(total_loss / max(1, ntok), 4)}
-        log.append(rec)
-        print(f"[ttrl step {step}] reward={rec['mean_reward']} "
-              f"label_acc={rec['label_accuracy']} gt_pass@1={rec['gt_pass@1']} "
-              f"maj_ratio={rec['majority_ratio']}", flush=True)
-        json.dump(log, open(os.path.join(args.artifacts, "train_log.json"), "w"), indent=2)
+            mr = sum(m["mean_r"] for m in group_meta) / len(group_meta)
+            lacc = sum(m["label_ok"] for m in group_meta) / len(group_meta)
+            gacc = sum(m["gt_acc"] for m in group_meta) / len(group_meta)
+            rat = sum(m["ratio"] for m in group_meta) / len(group_meta)
+            rec = {"step": step, "mean_reward": round(mr, 3),
+                   "label_accuracy": round(lacc, 3), "gt_pass@1": round(gacc, 3),
+                   "majority_ratio": round(rat, 3), "pg_loss": round(total_loss / max(1, ntok), 4)}
+            log.append(rec)
+            print(f"[ttrl step {step}] reward={rec['mean_reward']} "
+                  f"label_acc={rec['label_accuracy']} gt_pass@1={rec['gt_pass@1']} "
+                  f"maj_ratio={rec['majority_ratio']}", flush=True)
+            json.dump(log, open(os.path.join(args.artifacts, "train_log.json"), "w"), indent=2)
 
-    model.config.use_cache = True
-    model.save_pretrained(args.out)
-    tok.save_pretrained(args.out)
+            # Periodic save so a partial run (instance time limit / later crash)
+            # still yields an evaluable TTRL checkpoint.
+            if (step + 1) % 5 == 0 or step == args.steps - 1:
+                save_ckpt(f"step {step}")
+                saved_any = True
+        except torch.cuda.OutOfMemoryError:
+            print(f"[step {step}] step-level OOM; clearing cache and continuing", flush=True)
+            opt.zero_grad(set_to_none=True)
+            torch.cuda.empty_cache()
+            continue
+        except Exception as e:
+            import traceback
+            print(f"[step {step}] step failed ({type(e).__name__}: {e}); skipping", flush=True)
+            traceback.print_exc()
+            opt.zero_grad(set_to_none=True)
+            torch.cuda.empty_cache()
+            continue
+
+    # Final save (idempotent; ensures a checkpoint exists even if no periodic save fired)
+    save_ckpt("final")
     print("saved TTRL model to", args.out)
 
 

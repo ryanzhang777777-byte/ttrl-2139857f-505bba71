@@ -25,9 +25,9 @@ set -uo pipefail
 
 MODEL_ID="Qwen/Qwen3.5-0.8B-Base"
 STAGE="${STAGE:-all}"
-# Benchmark: MATH-L5 (hardest tier, 134 problems) — low base pass@1 leaves large
-# headroom while maj@n still gives usable consensus: the paper's huge-gain regime.
-TASK="${TASK:-MATH-L5-TTT}"
+# Benchmark: MATH-L1 (easiest tier, 43 problems) — a 0.8B model has enough prior
+# here for majority voting to produce signal (AIME is too hard: no consensus).
+TASK="${TASK:-MATH-L1-TTT}"
 ART=".openresearch/artifacts"
 mkdir -p "$ART"
 ROOT="$(cd "$(dirname "$0")" && pwd)"
@@ -72,12 +72,11 @@ $PY -m pip install --quiet "transformers>=4.57" accelerate "numpy<2.0.0" \
 $PY -m pip install --quiet --pre vllm \
   --extra-index-url https://wheels.vllm.ai/nightly 2>&1 | tail -5
 
-# FAST_TRAIN=1 skips the (already-proven) smoke gate AND the (already-measured)
-# baseline eval, jumping straight to TTRL training. The qwen3_5 vLLM stack and
-# the base AIME numbers (pass@1=1.67, maj@16=6.67) are established; re-running
-# them every iteration just burns GPU. Set FAST_TRAIN=0 to do the full pipeline.
-# Default OFF here: MATH-L1 is a new benchmark, so measure its real baseline
-# (the AIME baseline doesn't apply) then train then re-eval on the same set.
+# FAST_TRAIN=1 skips the smoke gate AND the baseline eval, jumping straight to
+# TTRL training. Default OFF here: this is a FRESH project with no prior runs, so
+# the first run measures everything self-contained — smoke gate (qwen3_5 serves
+# in vLLM), the REAL MATH-L1 baseline, then TTRL training, then re-eval on the
+# same test set. That makes the before/after margin fully credible in-project.
 FAST_TRAIN="${FAST_TRAIN:-0}"
 
 if [ "$FAST_TRAIN" = "1" ]; then
@@ -133,7 +132,7 @@ log "STAGE train: standalone TTRL GRPO (no verl) — test-time RL on ${TASK} tes
 $PY -u scripts/ttrl_grpo.py --model "$MODEL_ID" \
     --data "$TEST_JSON" \
     --out "$HFDIR" --artifacts "$ART" \
-    --steps "${TTRL_STEPS:-60}" --group-size 8 --prompts-per-step 8 \
+    --steps "${TTRL_STEPS:-30}" --group-size 8 --prompts-per-step 8 \
     --max-new-tokens 1024 --lr 1e-6 --kl-coef 0.0 2>&1 | tee "$ART/train.log" | tail -80
 TRAIN_RC=${PIPESTATUS[0]}
 [ "$TRAIN_RC" -ne 0 ] && log "training returned non-zero ($TRAIN_RC); see train.log"
